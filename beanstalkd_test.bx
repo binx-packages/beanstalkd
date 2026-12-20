@@ -1,0 +1,542 @@
+// Against a real Beanstalkd: run with ./test.sh, which starts one in
+// Docker on 127.0.0.1:51300. Each test uses its own tubes, since tests run
+// at the same time.
+
+import beanstalkd
+import process
+import time
+
+let URL = "beanstalk://127.0.0.1:51300"
+
+fn conn() -> beanstalkd.Conn {
+  beanstalkd.connect(URL) ?? panic("no Beanstalkd on 51300: run ./test.sh")
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+// The failure `r` ended with: its kind and message.
+fn failed(r: Int!) -> String {
+  match r {
+    ok(n) -> panic("it worked: {n}")
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+fn failed_unit(r: Bool!) -> String {
+  match r {
+    ok(_) -> panic("it worked")
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+fn is_none(j: beanstalkd.Job?) -> Bool {
+  match j {
+    some(_) -> false
+    none -> true
+  }
+}
+
+fn no_map(m: Map[String, String]?) -> Bool {
+  match m {
+    some(_) -> false
+    none -> true
+  }
+}
+
+fn finished(r: !) -> Bool! {
+  r?
+  true
+}
+
+// ------------------------------------------------------------ putting and taking
+
+fn test_put_reserve_delete() -> ! {
+  let q = conn()
+  let id = q.put("t-basic", "hello Montréal")?
+  assert(id > 0, "an id")
+
+  q.watch(["t-basic"])?
+  let job = q.reserve()?
+  assert_eq(job.id, id)
+  assert_eq(job.text(), "hello Montréal")
+
+  q.delete(job.id)?
+  assert(is_none(q.peek(id)?), "none")
+  q.close()
+}
+
+fn test_bodies_that_arent_text() -> ! {
+  let q = conn()
+  let body = Bytes.from_list([0, 255, 13, 10, 13, 10, 1]) ?? panic("bytes")
+  let id = q.put_bytes("t-bytes", body)?
+  q.watch(["t-bytes"])?
+  let job = q.reserve_within(1_000)? ?? panic("no job")
+  assert_eq(job.id, id)
+  assert_eq(job.body.hex(), "00ff0d0a0d0a01")
+  assert_eq(job.text(), "")
+
+  // An empty body is fine.
+  let empty = q.put("t-bytes", "")?
+  assert_eq((q.reserve_within(1_000)? ?? panic("no job")).id, empty)
+  q.delete(id)?
+  q.delete(empty)?
+  q.close()
+}
+
+fn test_priorities_and_delays() -> ! {
+  let q = conn()
+  let low = q.put_with("t-prio", "later", beanstalkd.settings().with_priority(2000))?
+  let high = q.put_with("t-prio", "first", beanstalkd.settings().with_priority(1))?
+  let delayed = q.put_with("t-prio", "delayed", beanstalkd.settings().delay(60_000))?
+  let quick = q.put_bytes_with("t-prio", "quick".to_bytes(), beanstalkd.settings().time_to_run(1_500))?
+
+  assert_eq((q.peek_ready("t-prio")? ?? panic("none")).id, high)
+  assert_eq((q.peek_delayed("t-prio")? ?? panic("none")).id, delayed)
+  assert_eq((q.stats_job(quick)? ?? panic("none"))["ttr"] ?? "", "2")
+  assert_eq((q.stats_job(low)? ?? panic("none"))["pri"] ?? "", "2000")
+
+  q.watch(["t-prio"])?
+  assert_eq(q.reserve()?.text(), "first")
+  for id in [low, high, delayed, quick] {
+    q.delete(id)?
+  }
+  q.close()
+}
+
+fn test_watching_a_set_of_tubes() -> ! {
+  let q = conn()
+  q.watch(["t-w1", "t-w2"])?
+  let both = q.watched()?
+  assert_eq(both.len(), 2)
+  assert((both[0] == "t-w1" and both[1] == "t-w2") or (both[0] == "t-w2" and both[1] == "t-w1"), both.join(","))
+
+  // A new set replaces the old one, default included.
+  q.watch(["t-w3"])?
+  assert_eq(q.watched()?.join(","), "t-w3")
+
+  let id = q.put("t-w1", "not watched")?
+  assert(is_none(q.reserve_within(1_000)?), "none")
+  q.delete(id)?
+
+  assert(failed_unit(finished(q.watch([]))).contains("watch needs at least one tube"), "empty")
+  q.close()
+}
+
+fn test_nothing_in_time() -> ! {
+  let q = conn()
+  q.watch(["t-empty"])?
+  let started = time.now_ms()
+  assert(is_none(q.reserve_within(1)?), "none")
+  assert(time.now_ms() - started >= 900, "a whole second")
+  assert(is_none(q.reserve_within(0)?), "none")
+  q.close()
+}
+
+// ------------------------------------------------------------ working on a job
+
+fn test_release_bury_kick_touch() -> ! {
+  let q = conn()
+  let id = q.put("t-life", "job")?
+  q.watch(["t-life"])?
+
+  // Released with a delay: delayed, then kicked back to ready.
+  q.reserve()?
+  q.release(id, 10, 60_000)?
+  assert_eq((q.stats_job(id)? ?? panic("none"))["state"] ?? "", "delayed")
+  assert_eq(q.kick("t-life", 10)?, 1)
+  assert_eq((q.stats_job(id)? ?? panic("none"))["state"] ?? "", "ready")
+
+  // Buried, then kicked by its id.
+  q.reserve()?
+  q.touch(id)?
+  q.bury(id, 5)?
+  assert_eq((q.peek_buried("t-life")? ?? panic("none")).id, id)
+  assert_eq((q.stats_job(id)? ?? panic("none"))["pri"] ?? "", "5")
+  q.kick_job(id)?
+
+  // Reserved again, by its id, and released at once.
+  let again = q.reserve_job(id)? ?? panic("none")
+  assert_eq(again.id, id)
+  q.release(id, 1024, 0)?
+
+  assert(is_none(q.reserve_job(999_999_999)?), "none")
+  q.delete(id)?
+  q.close()
+}
+
+fn test_a_job_running_out_of_time() -> ! {
+  let q = conn()
+  let id = q.put_with("t-ttr", "slow", beanstalkd.settings().time_to_run(1_000))?
+  q.watch(["t-ttr"])?
+  q.reserve()?
+
+  // Holding it, a second reserve says its time is nearly up.
+  match q.reserve_within(5_000) {
+    ok(_) -> panic("a job")
+    err(e) -> {
+      assert_eq(kind(e), "Conflict")
+      assert_eq(e.fields["code"] ?? "", "DEADLINE_SOON")
+    }
+  }
+  match q.reserve() {
+    ok(_) -> panic("a job")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "DEADLINE_SOON")
+  }
+  q.delete(id)?
+  q.close()
+}
+
+fn test_jobs_that_arent_there() -> ! {
+  let q = conn()
+  let gone = 999_999_999
+  assert(failed_unit(finished(q.delete(gone))).starts_with("NotFound: beanstalkd: no job 999999999"), "delete")
+  assert(failed_unit(finished(q.release(gone, 1, 0))).starts_with("NotFound"), "release")
+  assert(failed_unit(finished(q.bury(gone, 1))).starts_with("NotFound"), "bury")
+  assert(failed_unit(finished(q.touch(gone))).starts_with("NotFound"), "touch")
+  assert(failed_unit(finished(q.kick_job(gone))).starts_with("NotFound"), "kick-job")
+  assert(is_none(q.peek(gone)?), "none")
+  assert(no_map(q.stats_job(gone)?), "none")
+  assert(no_map(q.stats_tube("t-never-made")?), "none")
+  // Looking at a tube's jobs makes it exist (Beanstalkd's `use`), so it
+  // comes after stats_tube.
+  assert(is_none(q.peek_ready("t-never-made")?), "none")
+  assert(is_none(q.peek_buried("t-never-made")?), "none")
+  assert(failed_unit(finished(q.pause_tube("t-never-paused", 1_000))).starts_with("NotFound: beanstalkd: no tube named t-never-paused"), "pause")
+  q.close()
+}
+
+// ------------------------------------------------------------ looking
+
+fn test_counters_and_tubes() -> ! {
+  let q = conn()
+  let id = q.put("t-stats", "x")?
+
+  let s = q.stats()?
+  assert((s["version"] ?? "") != "", "a version")
+  assert(((s["current-connections"] ?? "0").to_int() ?? 0) >= 1, "connections")
+
+  let t = q.stats_tube("t-stats")? ?? panic("no tube")
+  assert_eq(t["name"] ?? "", "t-stats")
+  assert_eq(t["current-jobs-ready"] ?? "", "1")
+
+  var found = false
+  for name in q.tubes()? {
+    if name == "t-stats" {
+      found = true
+    }
+  }
+  assert(found, "listed")
+
+  q.pause_tube("t-stats", 2_000)?
+  assert_eq((q.stats_tube("t-stats")? ?? panic("none"))["pause"] ?? "", "2")
+  q.delete(id)?
+  q.close()
+}
+
+// ------------------------------------------------------------ mistakes refused
+
+fn test_names_and_numbers_checked_before_sending() -> ! {
+  let q = conn()
+  assert(failed(q.put("two words", "x")).contains("letters, digits and - + / ; . $ _ ( ) only, got two words"), "space")
+  assert(failed(q.put("emails\r\ndelete 1", "x")).starts_with("Invalid"), "a second command")
+  assert(failed(q.put("", "x")).contains("1 to 200 characters, got 0"), "empty")
+  var long = "t"
+  while long.len() <= 200 {
+    long = long + long
+  }
+  assert(failed(q.put(long, "x")).contains("1 to 200 characters"), "long")
+  assert(failed(q.put("-dash", "x")).contains("can't start with -"), "dash")
+  assert(failed(q.put("é", "x")).starts_with("Invalid"), "not ascii")
+
+  // Every allowed character works.
+  let ok = q.put("a-Z+0/;.$_()", "x")?
+  q.delete(ok)?
+
+  assert(failed(q.put_with("t-x", "x", beanstalkd.settings().with_priority(-1))).contains("0 to 4294967295, got -1"), "priority")
+  assert(failed(q.put_with("t-x", "x", beanstalkd.settings().with_priority(4294967296))).starts_with("Invalid"), "priority")
+  assert(failed(q.put_with("t-x", "x", beanstalkd.settings().delay(-1))).contains("can't be negative"), "delay")
+  assert(failed(q.put_with("t-x", "x", beanstalkd.settings().time_to_run(-5))).contains("can't be negative"), "ttr")
+  assert(failed_unit(finished(q.release(1, -1, 0))).starts_with("Invalid"), "release priority")
+  assert(failed_unit(finished(q.bury(1, 4294967296))).starts_with("Invalid"), "bury priority")
+  assert(failed(q.kick("t-x", 0)).contains("at least 1 job, got 0"), "kick")
+  assert(failed(q.kick("bad name", 1)).starts_with("Invalid"), "kick tube")
+  assert_eq(failed_unit(finished(q.watch(["bad name"]))).starts_with("Invalid"), true)
+  match q.stats_tube("bad name") {
+    ok(_) -> panic("asked")
+    err(e) -> assert_eq(kind(e), "Invalid")
+  }
+  match q.peek_delayed("bad name") {
+    ok(_) -> panic("asked")
+    err(e) -> assert_eq(kind(e), "Invalid")
+  }
+  assert(failed_unit(finished(q.pause_tube("bad name", 1))).starts_with("Invalid"), "pause tube")
+  q.close()
+}
+
+fn test_a_job_too_big() -> ! {
+  let q = conn()
+  var big = "x"
+  while big.len() < 70_000 {
+    big = big + big
+  }
+  let said = failed(q.put("t-big", big))
+  assert(said.starts_with("Invalid: beanstalkd: the job is 131072 bytes, more than the server takes"), said)
+
+  // The connection still works.
+  q.delete(q.put("t-big", "small")?)?
+  q.close()
+}
+
+// ------------------------------------------------------------ addresses
+
+fn test_addresses() -> ! {
+  for url in ["127.0.0.1:51300", "beanstalk://127.0.0.1:51300/", "beanstalk://127.0.0.1:51300?timeout=5000&connect_timeout=5&"] {
+    let q = beanstalkd.connect(url)?
+    assert(q.stats()?.len() > 10, url)
+    q.close()
+  }
+
+  for bad in ["http://localhost", "beanstalk://h?a?b", "beanstalk://[::1", "beanstalk://[::1]x", "beanstalk://::1:11300", "beanstalk://h:0", "beanstalk://h:x", "beanstalk://h:70000", "beanstalk://h?timeout=-1", "beanstalk://h?timeout", "beanstalk://h?colour=1"] {
+    match beanstalkd.connect(bad) {
+      ok(_) -> panic("connected to {bad}")
+      err(e) -> assert_eq(kind(e), "Invalid")
+    }
+  }
+
+  // Nothing listening.
+  match beanstalkd.connect("beanstalk://127.0.0.1:1") {
+    ok(_) -> panic("connected")
+    err(e) -> {
+      assert_eq(kind(e), "Unavailable")
+      assert(e.message.starts_with("beanstalkd: could not connect to 127.0.0.1:1"), e.message)
+    }
+  }
+  match beanstalkd.connect("beanstalk://127.0.0.1:1?connect_timeout=1") {
+    ok(_) -> panic("connected")
+    err(e) -> assert_eq(kind(e), "Unavailable")
+  }
+
+  // The defaults: localhost, 11300 (nothing there in the tests), and IPv6.
+  match beanstalkd.connect("beanstalk://") {
+    ok(q) -> q.close()
+    err(e) -> assert(e.message.starts_with("beanstalkd: could not connect to localhost:11300"), e.message)
+  }
+  match beanstalkd.connect("beanstalk://[::1]") {
+    ok(q) -> q.close()
+    err(e) -> assert(e.message.contains("::1"), e.message)
+  }
+  match beanstalkd.connect("beanstalk://[::1]:51399") {
+    ok(q) -> q.close()
+    err(e) -> assert(e.message.contains("51399"), e.message)
+  }
+}
+
+// ------------------------------------------------------------ the pool
+
+fn producer(q: beanstalkd.Conn, n: Int, done: Channel[Int]) {
+  let id = q.put("t-pool", "job {n}") ?? -1
+  done.send(id)
+}
+
+fn test_a_pool_shared_by_many_processes() -> ! {
+  let q = beanstalkd.pool(URL, 3)?
+  let done: Channel[Int] = channel(20)
+  for n in 0..20 {
+    spawn producer(q, n, done)
+  }
+  var ids: List[Int] = []
+  for _ in 0..20 {
+    ids.push(done.receive() ?? -1)
+  }
+
+  assert_eq((q.stats_tube("t-pool")? ?? panic("none"))["current-jobs-ready"] ?? "", "20")
+
+  // What needs a connection of its own is refused on the pool...
+  assert(failed_unit(finished(q.watch(["t-pool"]))).contains("watch on a pool: a reserved job belongs to one connection"), "watch")
+  match q.reserve_within(1) {
+    ok(_) -> panic("reserved")
+    err(e) -> assert_eq(kind(e), "Invalid")
+  }
+
+  // ...and done on one taken from it, which comes back as new.
+  let w = q.acquire()?
+  w.watch(["t-pool"])?
+  for _ in 0..20 {
+    let job = w.reserve()?
+    w.delete(job.id)?
+  }
+  w.close()
+
+  let again = q.acquire()?
+  assert_eq(again.watched()?.join(","), "default")
+  again.close()
+
+  // A connection of its own acquires itself.
+  let own = conn()
+  let same = own.acquire()?
+  same.close()
+
+  q.close()
+  assert(failed(q.put("t-pool", "late")).contains("the pool is closed"), "closed")
+  match q.acquire() {
+    ok(_) -> panic("lent")
+    err(e) -> assert_eq(e.message, "beanstalkd: the pool is closed")
+  }
+
+  match beanstalkd.pool(URL, 0) {
+    ok(_) -> panic("a pool of 0")
+    err(e) -> assert_eq(e.message, "beanstalkd: a pool needs at least 1 connection, got 0")
+  }
+  match beanstalkd.pool("beanstalk://127.0.0.1:1", 2) {
+    ok(_) -> panic("connected")
+    err(e) -> assert_eq(kind(e), "Unavailable")
+  }
+}
+
+fn hold(q: beanstalkd.Conn, held: Channel[Int]) -> ! {
+  let w = q.acquire()?
+  w.watch(["t-crash"])?
+  let job = w.reserve()?
+  held.send(job.id)
+  panic("crashed holding job {job.id}")
+}
+
+fn test_a_process_crashing_with_a_pooled_connection() -> ! {
+  let q = beanstalkd.pool(URL, 1)?
+  let id = q.put_with("t-crash", "x", beanstalkd.settings().time_to_run(60_000))?
+  let held: Channel[Int] = channel(1)
+  let p = spawn hold(q, held)
+  assert_eq(held.receive() ?? 0, id)
+  let _ = p.wait()
+
+  // Its connection was closed, so the job is ready again, and the pool
+  // opens a new connection.
+  var tries = 0
+  while ((q.stats_job(id)? ?? panic("none"))["state"] ?? "") != "ready" and tries < 50 {
+    time.sleep(20)
+    tries += 1
+  }
+  assert_eq((q.stats_job(id)? ?? panic("none"))["state"] ?? "", "ready")
+  q.delete(id)?
+  q.close()
+}
+
+fn waiter(q: beanstalkd.Conn, out: Channel[String]) {
+  match q.put("t-wait", "x") {
+    ok(id) -> {
+      q.delete(id) catch ignored {}
+      out.send("put")
+    }
+    err(e) -> out.send(e.message)
+  }
+}
+
+fn test_waiting_for_a_pooled_connection() -> ! {
+  let q = beanstalkd.pool(URL, 1)?
+  let mine = q.acquire()?
+  let out: Channel[String] = channel(2)
+  spawn waiter(q, out)
+  let gone = spawn waiter(q, out)
+  time.sleep(50)
+
+  // One stopped while it waits: the pool skips it.
+  gone.stop()
+
+  // Given back: the waiter gets it.
+  mine.close()
+  assert_eq(out.receive() ?? "", "put")
+
+  // Waiting when the pool closes.
+  let busy = q.acquire()?
+  spawn waiter(q, out)
+  time.sleep(50)
+  q.close()
+  assert_eq(out.receive() ?? "", "beanstalkd: the pool is closed")
+  busy.close()
+}
+
+// ------------------------------------------------------------ tracing
+
+type Seen {
+  starts: Channel[String]
+  ends: Channel[String]
+}
+
+fn test_tracing() -> ! {
+  let seen = Seen(channel(50), channel(50))
+  let start = fn(attrs: List[String]) -> String {
+    seen.starts.send(attrs.join(" "))
+    "token"
+  }
+  let end = fn(token: String, attrs: List[String]) {
+    seen.ends.send("{token} {attrs.join(" ")}")
+  }
+
+  let q = conn().traced(start, end)
+  let id = q.put("t-trace", "x")?
+  assert_eq(seen.starts.receive() ?? "", "messaging.system beanstalkd messaging.operation.name put messaging.destination.name t-trace server.address 127.0.0.1 server.port 51300")
+  assert_eq(seen.ends.receive() ?? "", "token messaging.message.id {id}")
+
+  q.delete(id)?
+  assert_eq(seen.starts.receive() ?? "", "messaging.system beanstalkd messaging.operation.name delete server.address 127.0.0.1 server.port 51300")
+  assert_eq(seen.ends.receive() ?? "", "token ")
+
+  q.delete(id) catch ignored {}
+  let _ = seen.starts.receive()
+  assert_eq(seen.ends.receive() ?? "", "token ")
+
+  // Through a pool, the borrowed connection reports too.
+  let p = beanstalkd.pool(URL, 1)?.traced(start, end)
+  assert(is_none(p.peek(id)?), "none")
+  assert((seen.starts.receive() ?? "") != "", "started")
+  assert_eq(seen.ends.receive() ?? "", "token ")
+  p.close()
+  q.close()
+}
+
+// ------------------------------------------------------------ closing
+
+fn test_closing_gives_reserved_jobs_back() -> ! {
+  let q = conn()
+  let id = q.put("t-close", "x")?
+  q.watch(["t-close"])?
+  q.reserve()?
+  q.close()
+
+  let other = conn()
+  assert_eq((other.stats_job(id)? ?? panic("none"))["state"] ?? "", "ready")
+  other.delete(id)?
+  other.close()
+
+  // A closed connection fails, and says so.
+  assert(failed(q.put("t-close", "x")).contains("the connection is closed"), "closed")
+}
+
+fn slow_reader(q: beanstalkd.Conn) -> ! {
+  q.watch(["t-slow"])?
+  let _ = q.with_timeout(300).reserve()?
+}
+
+fn test_time_limits() -> ! {
+  // reserve_within waits its own time on top of the connection's limit.
+  let q = conn().with_timeout(200)
+  q.watch(["t-limit"])?
+  assert(is_none(q.reserve_within(1_000)?), "none")
+
+  // reserve() waits as long as it takes, whatever the limit.
+  let r = spawn slow_reader(conn().with_timeout(-5))
+  time.sleep(100)
+  assert_eq(r.ended(), false)
+  r.stop()
+  q.close()
+}

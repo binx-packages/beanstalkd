@@ -1,0 +1,252 @@
+// The answers a healthy server rarely gives, from pretend servers: out of
+// memory, draining, a buried job, answers this client doesn't know, a
+// server that closes or never answers. Each test has its own port.
+
+import beanstalkd
+import net
+import time
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+fn said(r: Int!) -> String {
+  match r {
+    ok(n) -> "ok {n}"
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+fn said_unit(r: !) -> String {
+  match r {
+    ok -> "ok"
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+fn said_job(r: beanstalkd.Job?!) -> String {
+  match r {
+    ok(j) -> {
+      match j {
+        some(job) -> "job {job.id} {job.text()}"
+        none -> "none"
+      }
+    }
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+/*
+  A pretend server for one client: for each answer, it reads what the
+  client sends (one exchange: the client writes each exchange at once),
+  then writes the answer. "<close>" closes the connection instead, and
+  "<silent>" reads and never answers. An answer may come in two writes,
+  split at "|".
+*/
+fn serve(l: net.Listener, answers: List[String]) {
+  let c = l.accept() ?? panic("no client")
+  for a in answers {
+    let _ = c.read_bytes()
+    if a == "<close>" {
+      break
+    }
+    if a == "<silent>" {
+      time.sleep(2_000)
+      break
+    }
+    for part in a.split("|") {
+      let _ = c.write_bytes(part.to_bytes())
+      time.sleep(10)
+    }
+  }
+  c.close()
+}
+
+fn listen(port: Int) -> net.Listener {
+  net.listen(port) ?? panic("port {port} is taken")
+}
+
+fn client(port: Int) -> beanstalkd.Conn {
+  beanstalkd.connect("127.0.0.1:{port}") ?? panic("no pretend server")
+}
+
+// ------------------------------------------------------------ putting
+
+fn test_put_refused() {
+  let l = listen(23401)
+  spawn serve(l, ["USING t\r\nBURIED 7\r\n", "USING t\r\nDRAINING\r\n", "USING t\r\nWHAT 1\r\n"])
+  let q = client(23401)
+  assert_eq(said(q.put("t", "x")), "Unavailable: beanstalkd: the server is out of memory: job 7 was buried")
+  assert_eq(said(q.put("t", "x")), "Unavailable: beanstalkd: the server is draining: it takes no new jobs")
+  assert_eq(said(q.put("t", "x")), "Failed: beanstalkd: an answer this client doesn't know: WHAT 1")
+  q.close()
+  l.close_listener()
+}
+
+// ------------------------------------------------------------ errors any command can get
+
+fn test_server_errors() {
+  let l = listen(23402)
+  spawn serve(l, ["OUT_OF_MEMORY\r\n", "INTERNAL_ERROR\r\n", "BAD_FORMAT\r\n", "UNKNOWN_COMMAND\r\n", "EXPECTED_CRLF\r\n", "USING t\r\nOUT_OF_MEMORY\r\n"])
+  let q = client(23402)
+  assert_eq(said_unit(q.delete(1)), "Unavailable: beanstalkd: the server is out of memory")
+  assert_eq(said_unit(q.delete(1)), "Failed: beanstalkd: the server had an internal error")
+  assert_eq(said_unit(q.touch(1)), "Failed: beanstalkd: the server didn't understand a command (a bug: please report it)")
+  assert_eq(said_job(q.reserve_job(1)), "Failed: beanstalkd: the server doesn't know this command (reserve-job needs Beanstalkd 1.12)")
+  assert_eq(said_unit(q.bury(1, 1)), "Failed: beanstalkd: the server expected the end of a job (a bug: please report it)")
+  assert_eq(said(q.put("t", "x")), "Unavailable: beanstalkd: the server is out of memory")
+  q.close()
+  l.close_listener()
+}
+
+// ------------------------------------------------------------ answers this client doesn't know
+
+fn test_unknown_answers() {
+  let l = listen(23403)
+  spawn serve(l, ["WATCHING 1\r\nWHAT\r\n", "TIMED_OUT\r\n", "WHAT\r\n", "BURIED\r\n", "WHAT\r\n", "USING t\r\nWHAT\r\n", "WHAT\r\n", "WHAT\r\n", "WHAT\r\n", "WHAT\r\n"])
+  let q = client(23403)
+  assert_eq(said_unit(q.watch(["a", "b"])), "Failed: beanstalkd: an answer this client doesn't know: WHAT")
+  match q.reserve() {
+    ok(_) -> panic("a job")
+    err(e) -> assert_eq(e.message, "beanstalkd: an answer this client doesn't know: TIMED_OUT")
+  }
+  assert_eq(said_unit(q.delete(1)), "Failed: beanstalkd: an answer this client doesn't know: WHAT")
+  assert_eq(said_unit(q.release(1, 1, 0)), "Unavailable: beanstalkd: the server is out of memory: job 1 was buried")
+  assert_eq(said_unit(q.release(1, 1, 0)), "Failed: beanstalkd: an answer this client doesn't know: WHAT")
+  assert_eq(said(q.kick("t", 1)), "Failed: beanstalkd: an answer this client doesn't know: WHAT")
+  assert_eq(said_unit(q.pause_tube("t", 1)), "Failed: beanstalkd: an answer this client doesn't know: WHAT")
+  assert_eq(said_job(q.peek(1)), "Failed: beanstalkd: an answer this client doesn't know: WHAT")
+  assert_eq(said_job(q.reserve_within(1)), "Failed: beanstalkd: an answer this client doesn't know: WHAT")
+  match q.stats() {
+    ok(_) -> panic("counters")
+    err(e) -> assert_eq(e.message, "beanstalkd: an answer this client doesn't know: WHAT")
+  }
+  q.close()
+  l.close_listener()
+}
+
+// ------------------------------------------------------------ the wire
+
+fn test_answers_in_pieces_and_extra_bytes() {
+  let l = listen(23404)
+  spawn serve(l, ["FOU|ND 3 5\r\nhel|lo\r|\n", "OK 12\r\n---\n- \"a b\"\n\r\n", "DELETED\r\nEXTRA\r\n"])
+  let q = client(23404)
+  assert_eq(said_job(q.peek(3)), "job 3 hello")
+  match q.tubes() {
+    ok(t) -> assert_eq(t.join(","), "a b")
+    err(e) -> panic(e.message)
+  }
+  assert_eq(said_unit(q.delete(1)), "Failed: beanstalkd: the server sent more than was asked")
+  q.close()
+  l.close_listener()
+}
+
+fn test_a_server_that_closes() {
+  let l = listen(23405)
+  spawn serve(l, ["<close>"])
+  let q = client(23405)
+  assert_eq(said_unit(q.delete(1)), "Unavailable: beanstalkd: the server closed the connection")
+  q.close()
+  l.close_listener()
+}
+
+fn test_a_server_that_never_answers() {
+  let l = listen(23406)
+  spawn serve(l, ["<silent>"])
+  let q = client(23406).with_timeout(100)
+  let started = time.now_ms()
+  assert_eq(said_unit(q.delete(1)), "Unavailable: beanstalkd: no answer in time, and this connection can't be used again")
+  assert(time.now_ms() - started < 1_500, "in time")
+  q.close()
+  l.close_listener()
+}
+
+// ------------------------------------------------------------ tracing a failure
+
+type Seen {
+  ends: Channel[String]
+}
+
+fn test_tracing_failures() {
+  let l = listen(23407)
+  spawn serve(l, ["OUT_OF_MEMORY\r\n", "<close>"])
+  let seen = Seen(channel(10))
+  let start = fn(attrs: List[String]) -> String {
+    "t"
+  }
+  let end = fn(token: String, attrs: List[String]) {
+    seen.ends.send(attrs.join(" "))
+  }
+  let q = client(23407).traced(start, end)
+  q.delete(1) catch ignored {}
+  assert_eq(seen.ends.receive() ?? "", "error.type OUT_OF_MEMORY error.message beanstalkd: the server is out of memory")
+  q.delete(1) catch ignored {}
+  assert_eq(seen.ends.receive() ?? "", "error.type Unavailable error.message beanstalkd: the server closed the connection")
+  q.close()
+  l.close_listener()
+}
+
+// ------------------------------------------------------------ the pool
+
+// Answers the first connection's commands, then closes it; any further
+// connection is refused (the listener is closed).
+fn serve_once(l: net.Listener, answers: List[String]) {
+  serve(l, answers)
+  l.close_listener()
+}
+
+fn test_a_pool_whose_connection_breaks() {
+  let l = listen(23408)
+  spawn serve_once(l, ["<close>"])
+  let q = beanstalkd.pool("127.0.0.1:23408", 2) ?? panic("no pool")
+
+  // The connection breaks: the failure comes back, and the pool closes it.
+  assert_eq(said(q.put("t", "x")), "Unavailable: beanstalkd: the server closed the connection")
+
+  // A new one can't be opened: the server is gone.
+  assert(said(q.put("t", "x")).starts_with("Unavailable: beanstalkd: could not connect"), "refused")
+  q.close()
+}
+
+fn test_a_pool_giving_back_a_broken_watcher() {
+  let l = listen(23409)
+  // watch, then list-tubes-watched (for the ignores), then the pool's
+  // check when it comes back: the server closes instead.
+  spawn serve_once(l, ["WATCHING 2\r\n", "OK 18\r\n---\n- default\n- t\n\r\n", "WATCHING 1\r\n", "<close>"])
+  let q = beanstalkd.pool("127.0.0.1:23409", 1) ?? panic("no pool")
+  let w = q.acquire() ?? panic("no connection")
+  w.watch(["t"]) catch ignored {}
+  w.close()
+
+  // The pool found it broken and closed it; the next one can't open.
+  assert(said(q.put("t", "x")).starts_with("Unavailable"), "gone")
+  q.close()
+}
+
+fn test_a_tube_that_cant_be_ignored() {
+  let l = listen(23410)
+  spawn serve(l, ["WATCHING 2\r\n", "OK 18\r\n---\n- default\n- a\n\r\n", "NOT_IGNORED\r\n"])
+  let q = client(23410)
+  assert_eq(said_unit(q.watch(["a"])), "Failed: beanstalkd: an answer this client doesn't know: NOT_IGNORED")
+  q.close()
+  l.close_listener()
+}
+
+fn test_a_pool_keeps_a_connection_a_server_error_leaves_fine() {
+  let l = listen(23411)
+  // The put fails with the server's error, but the connection is fine:
+  // the pool checks it (list-tubes-watched) and lends it again.
+  spawn serve_once(l, ["USING t\r\nOUT_OF_MEMORY\r\n", "OK 14\r\n---\n- default\n\r\n", "USING t\r\nINSERTED 9\r\n"])
+  let q = beanstalkd.pool("127.0.0.1:23411", 1) ?? panic("no pool")
+  assert_eq(said(q.put("t", "x")), "Unavailable: beanstalkd: the server is out of memory")
+  assert_eq(said(q.put("t", "x")), "ok 9")
+  q.close()
+}

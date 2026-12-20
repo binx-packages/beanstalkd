@@ -1,0 +1,6 @@
+{
+  "name": "beanstalkd_examples",
+  "dependencies": {
+    "beanstalkd": ".."
+  }
+}

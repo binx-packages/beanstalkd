@@ -1,0 +1,63 @@
+// A web app puts emails to send in a tube, and workers send them: the
+// usual way to use Beanstalkd. Run it with a Beanstalkd on 51300 (the
+// tests' server: ../test.sh starts one).
+
+import beanstalkd
+import json
+import process
+
+type Email {
+  to: String
+  subject: String
+}
+
+// What a web request does: put the email to send, and answer at once.
+fn sign_up(q: beanstalkd.Conn, address: String) -> ! {
+  let email = Email(address, "Welcome to Montréal's book club")
+  q.put("example-emails", json.encode(email))?
+}
+
+// A worker: takes emails one at a time, and deletes each once it's sent.
+// One that fails is buried, to look at later.
+fn worker(q: beanstalkd.Conn, sent: Channel[String]) -> ! {
+  let w = q.acquire()?
+  w.watch(["example-emails"])?
+
+  while true {
+    match w.reserve_within(1_000)? {
+      none -> break
+      some(job) -> {
+        let email: Email? = json.decode(job.text())
+        match email {
+          some(e) -> {
+            sent.send("{e.to}: {e.subject}")
+            w.delete(job.id)?
+          }
+          none -> w.bury(job.id, 1024)?
+        }
+      }
+    }
+  }
+  w.close()
+}
+
+fn main() -> ! {
+  let q = beanstalkd.pool("beanstalk://127.0.0.1:51300", 4)?
+
+  for who in ["ana@example.com", "luc@example.com", "zoe@example.com"] {
+    sign_up(q, who)?
+  }
+
+  let sent: Channel[String] = channel(10)
+  let p = spawn worker(q, sent)
+  let _ = p.wait()
+  sent.close()
+
+  var count = 0
+  for line in sent {
+    print("sent to {line}")
+    count += 1
+  }
+  print("{count} emails sent")
+  q.close()
+}

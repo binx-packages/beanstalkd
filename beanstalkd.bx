@@ -1,0 +1,1143 @@
+/*
+  beanstalkd: a Beanstalkd client, written in BinX.
+
+    import beanstalkd
+
+    fn main() -> ! {
+      let q = beanstalkd.connect("beanstalk://localhost:11300")?
+
+      // A producer puts jobs in a tube...
+      q.put("emails", "\{\"to\": \"ana@example.com\"}")?
+
+      // ...and a worker takes them, one at a time.
+      q.watch(["emails"])?
+      match q.reserve_within(5_000)? {
+        some(job) -> {
+          print(job.text())
+          q.delete(job.id)?
+        }
+        none -> print("nothing in 5 seconds")
+      }
+
+      q.close()
+    }
+
+  Beanstalkd keeps jobs in tubes (named queues). A reserved job belongs
+  to the connection that reserved it: if that connection closes, or the
+  job's time to run passes, Beanstalkd gives it to another worker. So a
+  worker keeps its own connection, and `beanstalkd.pool` (shared by many
+  processes) does what needs no connection of its own: put, peek, kick,
+  stats.
+
+  Every protocol command has a function, names are checked before they're
+  sent (a tube name can't add a command), and the server's answers become
+  BinX values and failure kinds.
+
+  The file reads top to bottom:
+
+    types            a connection, a job, the settings
+    putting          put and put_with
+    working          watch, reserve, delete, release, bury, touch
+    looking          peek, kick, stats, tubes, pause
+    the pool         one process lending connections to many
+    tracing          OpenTelemetry's names for each command
+    the wire         lines, bodies, and the server's errors
+    addresses        beanstalk://host:port?timeout=...
+*/
+
+import net
+import process
+import time
+
+// ================================================================ types
+
+// How a connection reaches the server: TCP, or through a pool.
+enum Link {
+  Plain(c: net.Conn)
+  Pooled(box: Channel[Ask])
+
+  // Sends `data`, or fails: the connection is broken.
+  fn send(self, data: Bytes) -> ! {
+    var sent = false
+    match self {
+      Plain(c) -> sent = c.write_bytes(data)
+      Pooled(_) -> {}
+    }
+    if not sent {
+      return Unavailable("beanstalkd: the connection is closed", {"broken": "yes"})
+    }
+  }
+
+  fn shut(self) {
+    match self {
+      Plain(c) -> c.close()
+      Pooled(_) -> {}
+    }
+  }
+
+  // The next bytes from the server: none when it closed the connection.
+  // Unavailable once `deadline` (a time.now_ms() moment; 0 for none)
+  // passed.
+  fn recv(self, deadline: Int) -> Bytes?! {
+    var got: Bytes? = none
+    match self {
+      Plain(c) -> {
+        if deadline > 0 {
+          // At least 1 ms: a deadline just passed still gets its error.
+          let left = larger(deadline - time.now_ms(), 1)
+          got = c.read_bytes_within(left) catch late {
+            return Unavailable("beanstalkd: no answer in time, and this connection can't be used again", {"timeout": "yes", "broken": "yes"})
+          }
+        } else {
+          got = c.read_bytes()
+        }
+      }
+      Pooled(_) -> {}
+    }
+    got
+  }
+}
+
+// An open connection to a Beanstalkd server.
+type Conn {
+  link: Link
+  cfg: Config
+
+  // Lent by a pool: its number there, and the pool. -1 for a connection
+  // of its own.
+  lent: Int
+  home: Channel[Ask]?
+
+  // Who hears about each command (see `traced`): none for nobody.
+  tracer: Tracer?
+
+  // A copy of the connection that waits at most `ms` milliseconds for each
+  // answer (0: as long as it takes). Past it the call fails with
+  // Unavailable, and the connection can't be used again (a late answer
+  // would be taken for the next one's). `reserve_within` waits its own
+  // time on top of this.
+  fn with_timeout(self, ms: Int) -> Conn {
+    var c = self
+    c.cfg.timeout = larger(ms, 0)
+    c
+  }
+
+  // A copy of the connection (or pool) whose commands are reported to
+  // `start` and `end` (see Tracer).
+  fn traced(self, start: fn(List[String]) -> String, end: fn(String, List[String])) -> Conn {
+    var c = self
+    c.tracer = Tracer(start, end)
+    c
+  }
+
+  // Closes the connection: the jobs it reserved go back to their tubes. A
+  // pool closes every connection it holds. A connection taken from a pool
+  // with `acquire` goes back to it.
+  fn close(self) {
+    if self.lent >= 0 {
+      match self.home {
+        some(box) -> box.send(Give(self.lent, true))
+        none -> {}
+      }
+      return
+    }
+
+    match self.link {
+      Pooled(box) -> box.send(Shut)
+      Plain(_) -> {
+        // Polite, then closed: the server needs no answer to quit.
+        self.link.send("quit\r\n".to_bytes()) catch ignored {}
+        self.link.shut()
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- putting
+
+  // Puts a job in `tube`, with the usual settings (priority 1024, no delay,
+  // 60 seconds to run), and gives its id.
+  fn put(self, tube: String, body: String) -> Int! {
+    self.put_bytes_with(tube, body.to_bytes(), Settings(1024, 0, 60_000))
+  }
+
+  // `put` for a body that isn't text.
+  fn put_bytes(self, tube: String, body: Bytes) -> Int! {
+    self.put_bytes_with(tube, body, Settings(1024, 0, 60_000))
+  }
+
+  // `put` with settings: beanstalkd.settings().priority(1).delay(30_000).
+  fn put_with(self, tube: String, body: String, s: Settings) -> Int! {
+    self.put_bytes_with(tube, body.to_bytes(), s)
+  }
+
+  // `put_with` for a body that isn't text.
+  fn put_bytes_with(self, tube: String, body: Bytes, s: Settings) -> Int! {
+    check_tube(tube)?
+    check_settings(s)?
+
+    let cmd = "put {s.priority} {seconds(s.delay_ms)} {larger(seconds(s.ttr_ms), 1)} {body.len()}\r\n".to_bytes() + body + crlf()
+    let a = self.ask("put", tube, ["use {tube}\r\n".to_bytes(), cmd], 0)?
+    let words = a.lines[1].split(" ")
+
+    match words[0] {
+      "INSERTED" -> return id_in(words)
+      "BURIED" -> return Unavailable("beanstalkd: the server is out of memory: job {id_in(words)} was buried", {"code": "BURIED", "id": "{id_in(words)}"})
+      "JOB_TOO_BIG" -> return Invalid("beanstalkd: the job is {body.len()} bytes, more than the server takes (beanstalkd -z)", {"code": "JOB_TOO_BIG"})
+      "DRAINING" -> return Unavailable("beanstalkd: the server is draining: it takes no new jobs", {"code": "DRAINING"})
+      _ -> return unexpected(a.lines[1])
+    }
+  }
+
+  // ---------------------------------------------------------------- working
+
+  // Makes the connection take jobs from these tubes, and only these. Then
+  // `reserve` and `reserve_within` give jobs from them.
+  fn watch(self, tubes: List[String]) -> ! {
+    if tubes.len() == 0 {
+      return Invalid("beanstalkd: watch needs at least one tube")
+    }
+    for t in tubes {
+      check_tube(t)?
+    }
+    self.own("watch")?
+
+    var cmds: List[Bytes] = []
+    for t in tubes {
+      cmds.push("watch {t}\r\n".to_bytes())
+    }
+    for line in self.ask("watch", tubes.join(","), cmds, 0)?.lines {
+      if not line.starts_with("WATCHING ") {
+        return unexpected(line)
+      }
+    }
+
+    // Then what was watched before and isn't asked for any more.
+    for t in self.watched()? {
+      var wanted = false
+      for w in tubes {
+        if w == t {
+          wanted = true
+        }
+      }
+      if not wanted {
+        let got = self.one("ignore", "ignore {t}")?
+        if not got.starts_with("WATCHING ") {
+          return unexpected(got)
+        }
+      }
+    }
+  }
+
+  // The tubes this connection takes jobs from.
+  fn watched(self) -> List[String]! {
+    self.own("watched")?
+    yaml_list(self.data("list-tubes-watched", "", "list-tubes-watched\r\n")?)
+  }
+
+  // Waits for a job from the watched tubes, as long as it takes.
+  fn reserve(self) -> Job! {
+    self.own("reserve")?
+    let a = self.ask("reserve", "", ["reserve\r\n".to_bytes()], -1)?
+    match reserved(a)? {
+      some(job) -> return job
+      none -> return unexpected(a.lines[0])
+    }
+  }
+
+  // Waits at most `ms` milliseconds (rounded up to whole seconds, as
+  // Beanstalkd counts) for a job: none if none came.
+  fn reserve_within(self, ms: Int) -> Job?! {
+    self.own("reserve")?
+    let s = seconds(larger(ms, 0))
+    let a = self.ask("reserve", "", ["reserve-with-timeout {s}\r\n".to_bytes()], s * 1000)?
+    reserved(a)
+  }
+
+  // Reserves the job `id` itself, whatever its state (Beanstalkd 1.12 and
+  // later): none if there's no such job.
+  fn reserve_job(self, id: Int) -> Job?! {
+    self.own("reserve")?
+    let a = self.ask("reserve-job", "", ["reserve-job {id}\r\n".to_bytes()], 0)?
+    reserved(a)
+  }
+
+  // Deletes a job: done with it. NotFound if there's no such job, or
+  // another connection holds it.
+  fn delete(self, id: Int) -> ! {
+    self.simple("delete", "delete {id}", "DELETED", id)
+  }
+
+  // Gives a reserved job back to its tube, to be tried again: at a
+  // priority, after a delay (rounded up to seconds).
+  fn release(self, id: Int, priority: Int, delay_ms: Int) -> ! {
+    check_priority(priority)?
+    let line = self.one("release", "release {id} {priority} {seconds(larger(delay_ms, 0))}")?
+    match line {
+      "RELEASED" -> {}
+      "BURIED" -> return Unavailable("beanstalkd: the server is out of memory: job {id} was buried", {"code": "BURIED", "id": "{id}"})
+      "NOT_FOUND" -> return not_found(id)
+      _ -> return unexpected(line)
+    }
+  }
+
+  // Puts a reserved job aside, until `kick` or `kick_job`: for jobs that
+  // keep failing.
+  fn bury(self, id: Int, priority: Int) -> ! {
+    check_priority(priority)?
+    self.simple("bury", "bury {id} {priority}", "BURIED", id)
+  }
+
+  // Asks for more time on a reserved job: its time to run starts again.
+  fn touch(self, id: Int) -> ! {
+    self.simple("touch", "touch {id}", "TOUCHED", id)
+  }
+
+  // ---------------------------------------------------------------- looking
+
+  // A job by its id, whatever its state: none if there's no such job.
+  fn peek(self, id: Int) -> Job?! {
+    found(self.ask("peek", "", ["peek {id}\r\n".to_bytes()], 0)?, 0)
+  }
+
+  // The next ready job of `tube`, without reserving it.
+  fn peek_ready(self, tube: String) -> Job?! {
+    self.peek_in(tube, "peek-ready")
+  }
+
+  // The delayed job of `tube` that becomes ready first.
+  fn peek_delayed(self, tube: String) -> Job?! {
+    self.peek_in(tube, "peek-delayed")
+  }
+
+  // The next buried job of `tube`.
+  fn peek_buried(self, tube: String) -> Job?! {
+    self.peek_in(tube, "peek-buried")
+  }
+
+  // Moves up to `bound` jobs of `tube` back to ready: its buried jobs if it
+  // has any, its delayed ones otherwise. How many moved.
+  fn kick(self, tube: String, bound: Int) -> Int! {
+    check_tube(tube)?
+    if bound < 1 {
+      return Invalid("beanstalkd: kick moves at least 1 job, got {bound}")
+    }
+    let a = self.ask("kick", tube, ["use {tube}\r\n".to_bytes(), "kick {bound}\r\n".to_bytes()], 0)?
+    let words = a.lines[1].split(" ")
+    if words[0] != "KICKED" {
+      return unexpected(a.lines[1])
+    }
+    id_in(words)
+  }
+
+  // Moves one buried or delayed job back to ready.
+  fn kick_job(self, id: Int) -> ! {
+    self.simple("kick-job", "kick-job {id}", "KICKED", id)
+  }
+
+  // The server's counters (current-jobs-ready, total-jobs, version...).
+  fn stats(self) -> Map[String, String]! {
+    yaml_map(self.data("stats", "", "stats\r\n")?)
+  }
+
+  // A job's state (tube, state, pri, age, time-left, reserves...): none if
+  // there's no such job.
+  fn stats_job(self, id: Int) -> Map[String, String]?! {
+    let a = self.ask("stats-job", "", ["stats-job {id}\r\n".to_bytes()], 0)?
+    if a.lines[0] == "NOT_FOUND" {
+      return none
+    }
+    yaml_map(ok_data(a)?)
+  }
+
+  // A tube's counters: none if there's no such tube.
+  fn stats_tube(self, tube: String) -> Map[String, String]?! {
+    check_tube(tube)?
+    let a = self.ask("stats-tube", tube, ["stats-tube {tube}\r\n".to_bytes()], 0)?
+    if a.lines[0] == "NOT_FOUND" {
+      return none
+    }
+    yaml_map(ok_data(a)?)
+  }
+
+  // Every tube that exists.
+  fn tubes(self) -> List[String]! {
+    yaml_list(self.data("list-tubes", "", "list-tubes\r\n")?)
+  }
+
+  // Stops `tube` from giving jobs for `ms` milliseconds (rounded up to
+  // seconds). NotFound if there's no such tube.
+  fn pause_tube(self, tube: String, ms: Int) -> ! {
+    check_tube(tube)?
+    let line = self.one("pause-tube", "pause-tube {tube} {seconds(larger(ms, 0))}")?
+    match line {
+      "PAUSED" -> {}
+      "NOT_FOUND" -> return NotFound("beanstalkd: no tube named {tube}", {"code": "NOT_FOUND"})
+      _ -> return unexpected(line)
+    }
+  }
+
+  // ---------------------------------------------------------------- the pool's side
+
+  // Takes a connection of the pool for yourself, to watch and reserve on:
+  // the jobs it reserves stay with it. `close` gives it back. On a
+  // connection of its own, it gives the same connection.
+  fn acquire(self) -> Conn! {
+    match self.link {
+      Pooled(box) -> borrow_for(self, box)
+      Plain(_) -> self
+    }
+  }
+
+  // ---------------------------------------------------------------- inside
+
+  // Refuses what needs a connection of its own on a pool.
+  private fn own(self, what: String) -> ! {
+    match self.link {
+      Pooled(_) -> return Invalid("beanstalkd: {what} on a pool: a reserved job belongs to one connection, so take one with acquire() (or connect)")
+      Plain(_) -> {}
+    }
+  }
+
+  // A command answered by one word: `want`, or NOT_FOUND.
+  private fn simple(self, op: String, line: String, want: String, id: Int) -> ! {
+    let got = self.one(op, line)?
+    if got == "NOT_FOUND" {
+      return not_found(id)
+    }
+    if got != want {
+      return unexpected(got)
+    }
+  }
+
+  // A command whose answer is one line.
+  private fn one(self, op: String, line: String) -> String! {
+    self.ask(op, "", ["{line}\r\n".to_bytes()], 0)?.lines[0]
+  }
+
+  // A command answered by OK and its data.
+  private fn data(self, op: String, tube: String, line: String) -> String! {
+    ok_data(self.ask(op, tube, [line.to_bytes()], 0)?)
+  }
+
+  // `use` then a peek command, for a tube's jobs.
+  private fn peek_in(self, tube: String, cmd: String) -> Job?! {
+    check_tube(tube)?
+    found(self.ask(cmd, tube, ["use {tube}\r\n".to_bytes(), "{cmd}\r\n".to_bytes()], 0)?, 1)
+  }
+
+  // Sends commands in one write, and reads one answer for each: through a
+  // borrowed connection on a pool. `wait` is how many more milliseconds
+  // the server may take (a reserve's timeout); -1 for no limit at all.
+  private fn ask(self, op: String, tube: String, cmds: List[Bytes], wait: Int) -> Answer! {
+    match self.link {
+      Pooled(box) -> {
+        let c = borrow_for(self, box)?
+        let a = c.ask(op, tube, cmds, wait) catch e {
+          box.send(Give(c.lent, not broken(e)))
+          return e
+        }
+        box.send(Give(c.lent, true))
+        return a
+      }
+      Plain(_) -> {}
+    }
+
+    let token = trace_start(self, op, tube)
+
+    let a = exchange(self, cmds, wait) catch e {
+      trace_end(self, token, e.message, "")
+      return e
+    }
+
+    // A server error (OUT_OF_MEMORY, BAD_FORMAT...) as a failure.
+    for line in a.lines {
+      match server_failure(line) {
+        some(e) -> {
+          trace_end(self, token, e.message, line)
+          return e
+        }
+        none -> {}
+      }
+    }
+
+    trace_end(self, token, "", a.lines[a.lines.len() - 1])
+    a
+  }
+}
+
+// A job: its id and its body.
+type Job {
+  id: Int
+  body: Bytes
+
+  // The body as text ("" if it isn't UTF-8: use `body` for bytes).
+  fn text(self) -> String {
+    self.body.to_string() ?? ""
+  }
+}
+
+// How a job is put: priority (0 is the most urgent, up to 4294967295;
+// 1024 by default), a delay before it's ready, and its time to run: how
+// long a worker may hold it before Beanstalkd gives it to another (60
+// seconds by default). Times are in milliseconds, rounded up to the
+// seconds Beanstalkd counts.
+type Settings {
+  priority: Int
+  delay_ms: Int
+  ttr_ms: Int
+
+  fn with_priority(self, p: Int) -> Settings {
+    var s = self
+    s.priority = p
+    s
+  }
+
+  fn delay(self, ms: Int) -> Settings {
+    var s = self
+    s.delay_ms = ms
+    s
+  }
+
+  fn time_to_run(self, ms: Int) -> Settings {
+    var s = self
+    s.ttr_ms = ms
+    s
+  }
+}
+
+private fn check_settings(s: Settings) -> ! {
+  check_priority(s.priority)?
+  if s.delay_ms < 0 or s.ttr_ms < 0 {
+    return Invalid("beanstalkd: a delay or a time to run can't be negative")
+  }
+}
+
+// The usual settings, to change with with_priority, delay and time_to_run.
+fn settings() -> Settings {
+  Settings(1024, 0, 60_000)
+}
+
+// The answers to some commands: one line each, and the data of the last
+// one, if it had any.
+type Answer {
+  lines: List[String]
+  data: Bytes
+}
+
+// ================================================================ connecting
+
+/*
+  Connects to a Beanstalkd server:
+
+    beanstalk://host:port?timeout=5000&connect_timeout=5
+
+  The port is 11300 unless said. `host:port` alone works too. Settings:
+
+    timeout           ms to wait for each answer (0: no limit)
+    connect_timeout   seconds to wait for the connection (0: the system's)
+*/
+fn connect(url: String) -> Conn! {
+  parse_url(url)?.open()
+}
+
+// What an address says.
+type Config {
+  host: String
+  port: Int
+  timeout: Int
+  connect_timeout: Int
+
+  fn open(self) -> Conn! {
+    if self.connect_timeout > 0 {
+      let tcp = net.connect_within(self.host, self.port, self.connect_timeout * 1000) catch e {
+        return Unavailable("beanstalkd: {e.message}")
+      }
+      return Conn(Plain(tcp), self, -1, none, none)
+    }
+
+    let tcp = net.connect(self.host, self.port) catch e {
+      return Unavailable("beanstalkd: {e.message}")
+    }
+    Conn(Plain(tcp), self, -1, none, none)
+  }
+}
+
+private fn parse_url(url: String) -> Config! {
+  var rest = url.trim()
+  if rest.starts_with("beanstalk://") {
+    rest = rest.slice(12, rest.len())
+  } else if rest.contains("://") {
+    return Invalid("beanstalkd: an address starts with beanstalk://, got {url}")
+  }
+
+  var cfg = Config("localhost", 11300, 0, 0)
+
+  let parts = rest.split("?")
+  if parts.len() > 2 {
+    return Invalid("beanstalkd: one ? in an address, got {url}")
+  }
+
+  // host:port, [ipv6]:port, or a host alone.
+  var place = parts[0]
+  if place.ends_with("/") {
+    place = place.slice(0, place.len() - 1)
+  }
+  if place.starts_with("[") {
+    let end = place.find("]") ?? -1
+    if end < 0 {
+      return Invalid("beanstalkd: a [ without its ] in {url}")
+    }
+    cfg.host = place.slice(1, end)
+    place = place.slice(end + 1, place.len())
+    if place.starts_with(":") {
+      cfg.port = port_of(place.slice(1, place.len()), url)?
+    } else if place != "" {
+      return Invalid("beanstalkd: not an address: {url}")
+    }
+  } else if place != "" {
+    let hp = place.split(":")
+    if hp.len() > 2 {
+      return Invalid("beanstalkd: an IPv6 address goes in brackets: beanstalk://[::1]:11300")
+    }
+    if hp[0] != "" {
+      cfg.host = hp[0]
+    }
+    if hp.len() == 2 {
+      cfg.port = port_of(hp[1], url)?
+    }
+  }
+
+  if parts.len() == 2 {
+    for pair in parts[1].split("&") {
+      if pair == "" {
+        continue
+      }
+      let kv = pair.split("=")
+      let value = if kv.len() > 1 { kv[1] } else { "" }
+      let n = value.to_int() ?? -1
+      if n < 0 {
+        return Invalid("beanstalkd: {kv[0]} takes a number, got {value}")
+      }
+      match kv[0] {
+        "timeout" -> cfg.timeout = n
+        "connect_timeout" -> cfg.connect_timeout = n
+        _ -> return Invalid("beanstalkd: no setting named {kv[0]} (there's timeout and connect_timeout)")
+      }
+    }
+  }
+  cfg
+}
+
+private fn port_of(text: String, url: String) -> Int! {
+  let p = text.to_int() ?? 0
+  if p < 1 or p > 65535 {
+    return Invalid("beanstalkd: not a port: {text} in {url}")
+  }
+  p
+}
+
+// ================================================================ checks
+
+/*
+  A tube's name: 1 to 200 bytes, letters, digits and - + / ; . $ _ ( ),
+  not starting with -, as Beanstalkd says. Checked before anything is
+  sent, so a name can never carry a space or a line break, which would
+  make it a second command.
+*/
+private fn check_tube(name: String) -> ! {
+  if name.len() < 1 or name.len() > 200 {
+    return Invalid("beanstalkd: a tube's name has 1 to 200 characters, got {name.len()}")
+  }
+  if name.starts_with("-") {
+    return Invalid("beanstalkd: a tube's name can't start with -: {name}")
+  }
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    let ok = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or (b < 128 and "-+/;.$_()".contains(name.slice(i, i + 1)))
+    if not ok {
+      return Invalid("beanstalkd: a tube's name has letters, digits and - + / ; . $ _ ( ) only, got {name}")
+    }
+  }
+}
+
+private fn check_priority(p: Int) -> ! {
+  if p < 0 or p > 4294967295 {
+    return Invalid("beanstalkd: a priority is 0 to 4294967295, got {p}")
+  }
+}
+
+private fn larger(a: Int, b: Int) -> Int {
+  if a > b { a } else { b }
+}
+
+// Milliseconds as Beanstalkd's whole seconds, rounded up.
+private fn seconds(ms: Int) -> Int {
+  (ms + 999) / 1000
+}
+
+// ================================================================ the wire
+
+private fn crlf() -> Bytes {
+  "\r\n".to_bytes()
+}
+
+/*
+  Sends the commands in one write, then reads one answer line for each,
+  and the data after the last one when it says how long it is (RESERVED,
+  FOUND, OK). The time limit for the answers is the connection's timeout,
+  plus `wait` (a reserve's); -1 waits as long as it takes.
+*/
+private fn exchange(conn: Conn, cmds: List[Bytes], wait: Int) -> Answer! {
+  var out = "".to_bytes()
+  for c in cmds {
+    out = out + c
+  }
+  conn.link.send(out)?
+
+  let deadline = if wait < 0 or conn.cfg.timeout == 0 { 0 } else { time.now_ms() + conn.cfg.timeout + wait }
+
+  var buf = "".to_bytes()
+  var lines: List[String] = []
+  var data = "".to_bytes()
+
+  // The server answers every command in turn, even after an error.
+  for _ in cmds {
+    // One line.
+    var end = buf.find(crlf()) ?? -1
+    while end < 0 {
+      buf = buf + more(conn.link, deadline)?
+      end = buf.find(crlf()) ?? -1
+    }
+    let line = buf.slice(0, end).to_string() ?? ""
+    buf = buf.slice(end + 2, buf.len())
+    lines.push(line)
+
+    // Its data, for the answers that have some.
+    let words = line.split(" ")
+    let n = match words[0] {
+      "RESERVED" -> size_in(words, 2)
+      "FOUND" -> size_in(words, 2)
+      "OK" -> size_in(words, 1)
+      _ -> -1
+    }
+    if n >= 0 {
+      while buf.len() < n + 2 {
+        buf = buf + more(conn.link, deadline)?
+      }
+      data = buf.slice(0, n)
+      buf = buf.slice(n + 2, buf.len())
+    }
+
+  }
+
+  if buf.len() > 0 {
+    return Failed("beanstalkd: the server sent more than was asked", {"broken": "yes"})
+  }
+  Answer(lines, data)
+}
+
+private fn more(link: Link, deadline: Int) -> Bytes! {
+  match link.recv(deadline)? {
+    none -> Unavailable("beanstalkd: the server closed the connection", {"broken": "yes"})
+    some(chunk) -> chunk
+  }
+}
+
+// The number at `at` in an answer's words: -1 if it isn't one.
+private fn size_in(words: List[String], at: Int) -> Int {
+  if words.len() <= at {
+    return -1
+  }
+  let n = words[at].to_int() ?? -1
+  n
+}
+
+private fn id_in(words: List[String]) -> Int {
+  size_in(words, 1)
+}
+
+// RESERVED: a job; TIMED_OUT: none; DEADLINE_SOON: a failure (a job this
+// connection holds is about to go back: touch it or finish it).
+private fn reserved(a: Answer) -> Job?! {
+  let words = a.lines[0].split(" ")
+  match words[0] {
+    "RESERVED" -> return Job(id_in(words), a.data)
+    "TIMED_OUT" -> return none
+    "NOT_FOUND" -> return none
+    "DEADLINE_SOON" -> return Conflict("beanstalkd: a job this connection holds is about to run out of time: touch it, or finish it", {"code": "DEADLINE_SOON"})
+    _ -> return unexpected(a.lines[0])
+  }
+}
+
+// FOUND: a job; NOT_FOUND: none. `at` is the answer to look at.
+private fn found(a: Answer, at: Int) -> Job?! {
+  let words = a.lines[at].split(" ")
+  match words[0] {
+    "FOUND" -> return Job(id_in(words), a.data)
+    "NOT_FOUND" -> return none
+    _ -> return unexpected(a.lines[at])
+  }
+}
+
+private fn ok_data(a: Answer) -> String! {
+  if not a.lines[0].starts_with("OK ") {
+    return unexpected(a.lines[0])
+  }
+  a.data.to_string() ?? ""
+}
+
+// The errors any command can get, as failures: none for other answers.
+private fn server_failure(line: String) -> Error? {
+  match line {
+    "OUT_OF_MEMORY" -> failure("Unavailable", "beanstalkd: the server is out of memory", {"code": line})
+    "INTERNAL_ERROR" -> failure("Failed", "beanstalkd: the server had an internal error", {"code": line})
+    "BAD_FORMAT" -> failure("Failed", "beanstalkd: the server didn't understand a command (a bug: please report it)", {"code": line})
+    "UNKNOWN_COMMAND" -> failure("Failed", "beanstalkd: the server doesn't know this command (reserve-job needs Beanstalkd 1.12)", {"code": line})
+    "EXPECTED_CRLF" -> failure("Failed", "beanstalkd: the server expected the end of a job (a bug: please report it)", {"code": line})
+    _ -> none
+  }
+}
+
+private fn not_found(id: Int) -> Error {
+  failure("NotFound", "beanstalkd: no job {id}, or another connection holds it", {"code": "NOT_FOUND"})
+}
+
+private fn unexpected(line: String) -> Error {
+  failure("Failed", "beanstalkd: an answer this client doesn't know: {line}", {"broken": "yes"})
+}
+
+// A failure of a kind, as a value to return from any function.
+private fn failure(kind: String, message: String, fields: Map[String, String]) -> Error {
+  var out: Error? = none
+  raise(kind, message, fields) catch e { out = e }
+  out ?? panic("beanstalkd: no failure")
+}
+
+private fn raise(kind: String, message: String, fields: Map[String, String]) -> ! {
+  match kind {
+    "NotFound" -> NotFound(message, fields)
+    "Unavailable" -> Unavailable(message, fields)
+    _ -> Failed(message, fields)
+  }
+}
+
+private fn broken(e: Error) -> Bool {
+  match e.fields["broken"] {
+    some(_) -> true
+    none -> false
+  }
+}
+
+/*
+  Beanstalkd's YAML is two shapes only: a list (`- name` lines) and a
+  map (`key: value` lines), after a `---` line.
+*/
+private fn yaml_list(text: String) -> List[String] {
+  var out: List[String] = []
+  for line in text.split("\n") {
+    if line.starts_with("- ") {
+      out.push(unquote(line.slice(2, line.len())))
+    }
+  }
+  out
+}
+
+private fn yaml_map(text: String) -> Map[String, String] {
+  var out: Map[String, String] = {}
+  for line in text.split("\n") {
+    let at = line.find(": ") ?? -1
+    if at > 0 {
+      out[line.slice(0, at)] = unquote(line.slice(at + 2, line.len()))
+    }
+  }
+  out
+}
+
+private fn unquote(s: String) -> String {
+  if s.len() >= 2 and s.starts_with("\"") and s.ends_with("\"") {
+    return s.slice(1, s.len() - 1)
+  }
+  s
+}
+
+// ================================================================ the pool
+
+/*
+  A connection that many processes share: each call borrows one of up to
+  `size` real connections, and gives it back when done. For putting,
+  peeking, kicking and counters; a worker takes its own with
+  `acquire()` (or `connect`), since a reserved job belongs to the
+  connection that reserved it.
+
+    let q = beanstalkd.pool("beanstalk://localhost:11300", 10)?
+    spawn handle(q, request)    // each process puts with q as usual
+
+  A connection that comes back broken is closed and replaced, and one held
+  by a process that crashes is closed (its reserved jobs go back). The
+  first connection opens at once, so a wrong address fails here.
+*/
+fn pool(url: String, size: Int) -> Conn! {
+  if size < 1 {
+    return Invalid("beanstalkd: a pool needs at least 1 connection, got {size}")
+  }
+
+  let cfg = parse_url(url)?
+  let first = cfg.open()?
+
+  let box: Channel[Ask] = channel()
+  spawn keep(box, cfg, size, first)
+
+  Conn(Pooled(box), cfg, -1, none, none)
+}
+
+// What the pool's process is asked.
+enum Ask {
+  // A process wants a connection: send it to `reply`. `who` is watched, so
+  // a connection it never gives back (it crashed) is closed.
+  Take(reply: Channel[Conn!], who: Process)
+
+  // Connection `id` comes back; `healthy` when it can be lent again.
+  Give(id: Int, healthy: Bool)
+
+  // The process that had connection `id` ended without giving it back.
+  Lost(id: Int)
+
+  // Close everything.
+  Shut
+}
+
+// A process waiting for a connection.
+type Waiter {
+  reply: Channel[Conn!]
+  who: Process
+}
+
+/*
+  The pool's process: owns every connection, and lends them one at a
+  time. Idle connections and waiting processes are kept in Maps, which
+  keep the order things were added in: the first key is the oldest.
+
+  A connection lent by `acquire` may have watched other tubes: it comes
+  back to `default` alone (watch then ignore), so the next one to borrow
+  it starts as a new connection would.
+*/
+private fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
+  var idle: Map[Int, Conn] = {0: first}
+  var lent: Map[Int, Conn] = {}
+  var guards: Map[Int, Process] = {}
+  var waiting: Map[Int, Waiter] = {}
+  var count = 1
+  var serial = 0
+  var closed = false
+
+  for ask in box {
+    match ask {
+      Take(reply, who) -> {
+        if closed {
+          reply.send(Unavailable("beanstalkd: the pool is closed"))
+        } else {
+          serial += 1
+          waiting[serial] = Waiter(reply, who)
+        }
+      }
+
+      Give(id, healthy) -> {
+        // Back in time: its guard isn't needed.
+        match guards[id] {
+          some(g) -> g.stop()
+          none -> {}
+        }
+        guards.remove(id)
+
+        match lent[id] {
+          some(c) -> {
+            lent.remove(id)
+            if healthy and not closed and reset(c) {
+              idle[id] = c
+            } else {
+              c.link.shut()
+              count -= 1
+            }
+          }
+          none -> {}
+        }
+      }
+
+      Lost(id) -> {
+        // Its process ended holding it: close it, and the server gives
+        // back whatever it had reserved.
+        guards.remove(id)
+
+        match lent[id] {
+          some(c) -> {
+            lent.remove(id)
+            c.link.shut()
+            count -= 1
+          }
+          none -> {}
+        }
+      }
+
+      Shut -> {
+        // Idle connections close now; lent ones when they come back.
+        closed = true
+
+        for c in idle.values() {
+          c.close()
+        }
+        idle = {}
+
+        for w in waiting.values() {
+          w.reply.send(Unavailable("beanstalkd: the pool is closed"))
+        }
+        waiting = {}
+      }
+    }
+
+    // Serve whoever waits, oldest first, while a connection is idle or
+    // there's room to open one.
+    for wid in waiting.keys() {
+      let w = waiting[wid] ?? Waiter(channel(), process.current())
+
+      if w.who.ended() {
+        // It ended while waiting: it needs nothing.
+        waiting.remove(wid)
+        continue
+      }
+
+      var conn: Conn? = none
+
+      if idle.len() > 0 {
+        let oldest = idle.keys()[0]
+        conn = idle[oldest]
+        idle.remove(oldest)
+
+      } else if count < size {
+        match cfg.open() {
+          ok(c) -> {
+            conn = c
+            count += 1
+          }
+          err(e) -> {
+            waiting.remove(wid)
+            w.reply.send(e)
+            continue
+          }
+        }
+      }
+
+      match conn {
+        none -> break
+        some(c) -> {
+          waiting.remove(wid)
+          serial += 1
+
+          var lend = c
+          lend.lent = serial
+          lend.home = box
+
+          lent[serial] = c
+          guards[serial] = spawn guard(w.who, serial, box)
+          w.reply.send(lend)
+        }
+      }
+    }
+  }
+}
+
+// Back to watching `default` alone: true when the connection is fine.
+private fn reset(c: Conn) -> Bool {
+  let mine = Conn(c.link, c.cfg, -1, none, none)
+  let tubes = mine.watched() catch failed { return false }
+  if tubes.len() == 1 and tubes[0] == "default" {
+    return true
+  }
+  mine.watch(["default"]) catch failed { return false }
+  true
+}
+
+// Waits for the borrowing process to end, and tells the pool if it ended
+// still holding the connection. (When the connection comes back first, the
+// pool stops this guard.)
+private fn guard(who: Process, id: Int, box: Channel[Ask]) {
+  let _ = who.wait()
+  box.send(Lost(id))
+}
+
+private fn take(reply: Channel[Conn!]) -> Conn! {
+  reply.receive() ?? Unavailable("beanstalkd: the pool is closed")
+}
+
+// Borrows a connection for `q`'s work: it reports to `q`'s tracer.
+private fn borrow_for(q: Conn, box: Channel[Ask]) -> Conn! {
+  let reply: Channel[Conn!] = channel()
+  box.send(Take(reply, process.current()))
+
+  // The pool always answers (it never closes its mailbox).
+  var c = take(reply)?
+  c.tracer = q.tracer
+  c.cfg.timeout = q.cfg.timeout
+  c
+}
+
+// ================================================================ tracing
+
+/*
+  What `traced` reports. For each command, `start` gets OpenTelemetry's
+  attributes as name, value pairs:
+
+    messaging.system              "beanstalkd"
+    messaging.operation.name      put, reserve, delete, peek-ready...
+    messaging.destination.name    the tube, when there's one
+    server.address                the host
+    server.port                   the port
+
+  and gives back a token, handed to `end` with what happened:
+  `messaging.message.id` when the answer named a job, and `error.type`
+  and `error.message` when it failed.
+*/
+type Tracer {
+  start: fn(List[String]) -> String
+  end: fn(String, List[String])
+}
+
+private fn trace_start(conn: Conn, op: String, tube: String) -> String {
+  match conn.tracer {
+    none -> ""
+    some(t) -> {
+      let start = t.start
+      var attrs = ["messaging.system", "beanstalkd", "messaging.operation.name", op]
+      if tube != "" {
+        attrs.push("messaging.destination.name")
+        attrs.push(tube)
+      }
+      attrs.push("server.address")
+      attrs.push(conn.cfg.host)
+      attrs.push("server.port")
+      attrs.push("{conn.cfg.port}")
+      start(attrs)
+    }
+  }
+}
+
+// `failure` is the error's message ("" when it went well); `line` the
+// server's last answer.
+private fn trace_end(conn: Conn, token: String, failure: String, line: String) {
+  match conn.tracer {
+    none -> {}
+    some(t) -> {
+      let end = t.end
+      let words = line.split(" ")
+      if failure != "" {
+        end(token, ["error.type", if line != "" { words[0] } else { "Unavailable" }, "error.message", failure])
+        return
+      }
+      let id = id_in(words)
+      if (words[0] == "INSERTED" or words[0] == "RESERVED" or words[0] == "FOUND") and id >= 0 {
+        end(token, ["messaging.message.id", "{id}"])
+      } else {
+        end(token, [])
+      }
+    }
+  }
+}
