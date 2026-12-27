@@ -169,6 +169,24 @@ fn test_a_server_that_never_answers() {
   l.close_listener()
 }
 
+// Takes the connection, and never reads from it.
+fn deaf(l: net.Listener) {
+  let c = l.accept() ?? panic("no client")
+  time.sleep(60_000)
+  c.close()
+}
+
+// A job too big for the system to keep on its way ends at the time limit too.
+fn test_a_server_that_stops_reading() {
+  let l = net.listen(0) ?? panic("no free port")
+  spawn deaf(l)
+  let q = client(l.port).with_timeout(200)
+  let started = time.now_ms()
+  let said = said(q.put("photos", "x".repeat(20_000_000)))
+  assert_eq(said, "Unavailable: beanstalkd: the server didn't take the command in time, and this connection can't be used again")
+  assert(time.now_ms() - started < 5_000, "in time")
+}
+
 // ------------------------------------------------------------ tracing a failure
 
 type Seen {

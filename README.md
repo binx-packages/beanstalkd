@@ -158,7 +158,7 @@ w.close()
 
 ## Time limits
 
-`timeout` in the address, or `q.with_timeout(ms)` for a copy of the connection, is how long to wait for each answer. Past it the call fails with `Unavailable`, and the connection can't be used again, since a late answer would be taken for the next command's. `reserve_within(ms)` waits its own time on top of that, and `reserve()` waits as long as it takes.
+`timeout` in the address, or `q.with_timeout(ms)` for a copy of the connection, is how long the server has to take a command, and then to answer it. Past it the call fails with `Unavailable`, and the connection can't be used again, since a late answer would be taken for the next command's. `reserve_within(ms)` waits its own time on top of that, and `reserve()` waits as long as it takes.
 
 ## Failures
 

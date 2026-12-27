@@ -56,11 +56,16 @@ enum Link {
   Plain(c: net.Conn)
   Pooled(box: Channel[Ask])
 
-  // Sends `data`, or fails: the connection is broken.
-  fn send(self, data: Bytes) -> ! {
+  // Sends `data` within `ms` (0: no limit), or fails: the connection is
+  // broken, or the server stopped reading.
+  fn send(self, data: Bytes, ms: Int) -> ! {
     var sent = false
     match self {
-      Plain(c) -> sent = c.write_bytes(data)
+      Plain(c) -> sent = if ms == 0 { c.write_bytes(data) } else {
+        c.write_bytes_within(data, ms) catch late {
+          return Unavailable("beanstalkd: the server didn't take the command in time, and this connection can't be used again", {"timeout": "yes", "broken": "yes"})
+        }
+      }
       Pooled(_) -> {}
     }
     if not sent {
@@ -146,7 +151,7 @@ type Conn {
       Pooled(box) -> box.send(Shut)
       Plain(_) -> {
         // Polite, then closed: the server needs no answer to quit.
-        self.link.send("quit\r\n".to_bytes()) catch ignored {}
+        self.link.send("quit\r\n".to_bytes(), self.cfg.timeout) catch ignored {}
         self.link.shut()
       }
     }
@@ -692,7 +697,7 @@ private fn exchange(conn: Conn, cmds: List[Bytes], wait: Int) -> Answer! {
   for c in cmds {
     out = out + c
   }
-  conn.link.send(out)?
+  conn.link.send(out, conn.cfg.timeout)?
 
   let deadline = if wait < 0 or conn.cfg.timeout == 0 { 0 } else { time.now_ms() + conn.cfg.timeout + wait }
 
