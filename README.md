@@ -203,7 +203,7 @@ BEANSTALKD_VERSION=1.12 ./test.sh         # the other one
 ./test.sh --all                           # both, one after the other
 ```
 
-`test.sh` starts the server in Docker, runs every test with coverage, then runs [examples/emails.bx](examples/emails.bx). Less than 100% of the package's lines run is a failure. What a healthy server never answers (out of memory, draining, an answer the protocol doesn't name, a server that stops answering) is checked against pretend servers (`wire_test.bx`).
+`test.sh` starts the server in Docker, runs every test with coverage, then runs [examples/emails.bx](examples/emails.bx). Less than 100% of the package's lines run is a failure. What a healthy server never answers (out of memory, draining, an answer the protocol doesn't name, a server that stops answering) is checked against pretend servers (`tests/wire_test.bx`).
 
 ## License
 
