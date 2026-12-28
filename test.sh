@@ -7,7 +7,7 @@
 # official image: Alpine's package is used, 1.12 from Alpine 3.14 and 1.13
 # from Alpine 3.22.)
 #
-# The server listens on 127.0.0.1:51300.
+# The server listens on 127.0.0.1:20300.
 set -eu
 cd "$(dirname "$0")"
 
@@ -28,7 +28,7 @@ esac
 
 name=binx-beanstalkd-test
 docker rm -fv "$name" >/dev/null 2>&1 || true
-docker run -d --name "$name" -p 127.0.0.1:51300:11300 "$image" \
+docker run -d --name "$name" -p 127.0.0.1:20300:11300 "$image" \
   sh -c 'apk add --no-cache beanstalkd >/dev/null && exec beanstalkd -l 0.0.0.0 -p 11300' >/dev/null
 
 # KEEP=1 leaves the server running afterwards, to run single test files.
@@ -38,7 +38,7 @@ fi
 
 # Ready when it answers.
 tries=0
-until printf 'stats\r\nquit\r\n' | nc -w 2 127.0.0.1 51300 2>/dev/null | grep -q '^OK'; do
+until printf 'stats\r\nquit\r\n' | nc -w 2 127.0.0.1 20300 2>/dev/null | grep -q '^OK'; do
   tries=$((tries + 1))
   if [ "$tries" -gt 60 ]; then
     echo "test.sh: Beanstalkd didn't start" >&2

@@ -1,15 +1,15 @@
 // Against a real Beanstalkd: run with ./test.sh, which starts one in
-// Docker on 127.0.0.1:51300. Each test uses its own tubes, since tests run
+// Docker on 127.0.0.1:20300. Each test uses its own tubes, since tests run
 // at the same time.
 
 import beanstalkd
 import process
 import time
 
-let URL = "beanstalk://127.0.0.1:51300"
+let URL = "beanstalk://127.0.0.1:20300"
 
 fn conn() -> beanstalkd.Conn {
-  beanstalkd.connect(URL) ?? panic("no Beanstalkd on 51300: run ./test.sh")
+  beanstalkd.connect(URL) ?? panic("no Beanstalkd on 20300: run ./test.sh")
 }
 
 fn kind(e: Error) -> String {
@@ -300,7 +300,7 @@ fn test_a_job_too_big() -> ! {
 // ------------------------------------------------------------ addresses
 
 fn test_addresses() -> ! {
-  for url in ["127.0.0.1:51300", "beanstalk://127.0.0.1:51300/", "beanstalk://127.0.0.1:51300?timeout=5000&connect_timeout=5&"] {
+  for url in ["127.0.0.1:20300", "beanstalk://127.0.0.1:20300/", "beanstalk://127.0.0.1:20300?timeout=5000&connect_timeout=5&"] {
     let q = beanstalkd.connect(url)?
     assert(q.stats()?.len() > 10, url)
     q.close()
@@ -335,9 +335,9 @@ fn test_addresses() -> ! {
     ok(q) -> q.close()
     err(e) -> assert(e.message.contains("::1"), e.message)
   }
-  match beanstalkd.connect("beanstalk://[::1]:51399") {
+  match beanstalkd.connect("beanstalk://[::1]:20399") {
     ok(q) -> q.close()
-    err(e) -> assert(e.message.contains("51399"), e.message)
+    err(e) -> assert(e.message.contains("20399"), e.message)
   }
 }
 
@@ -484,11 +484,11 @@ fn test_tracing() -> ! {
 
   let q = conn().traced(start, end)
   let id = q.put("t-trace", "x")?
-  assert_eq(seen.starts.receive() ?? "", "messaging.system beanstalkd messaging.operation.name put messaging.destination.name t-trace server.address 127.0.0.1 server.port 51300")
+  assert_eq(seen.starts.receive() ?? "", "messaging.system beanstalkd messaging.operation.name put messaging.destination.name t-trace server.address 127.0.0.1 server.port 20300")
   assert_eq(seen.ends.receive() ?? "", "token messaging.message.id {id}")
 
   q.delete(id)?
-  assert_eq(seen.starts.receive() ?? "", "messaging.system beanstalkd messaging.operation.name delete server.address 127.0.0.1 server.port 51300")
+  assert_eq(seen.starts.receive() ?? "", "messaging.system beanstalkd messaging.operation.name delete server.address 127.0.0.1 server.port 20300")
   assert_eq(seen.ends.receive() ?? "", "token ")
 
   q.delete(id) catch ignored {}

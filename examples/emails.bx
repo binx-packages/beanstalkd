@@ -1,5 +1,5 @@
 // A web app puts emails to send in a tube, and workers send them: the
-// usual way to use Beanstalkd. Run it with a Beanstalkd on 51300 (the
+// usual way to use Beanstalkd. Run it with a Beanstalkd on 20300 (the
 // tests' server: ../test.sh starts one).
 
 import beanstalkd
@@ -42,7 +42,7 @@ fn worker(q: beanstalkd.Conn, sent: Channel[String]) -> ! {
 }
 
 fn main() -> ! {
-  let q = beanstalkd.pool("beanstalk://127.0.0.1:51300", 4)?
+  let q = beanstalkd.pool("beanstalk://127.0.0.1:20300", 4)?
 
   for who in ["ana@example.com", "luc@example.com", "zoe@example.com"] {
     sign_up(q, who)?
